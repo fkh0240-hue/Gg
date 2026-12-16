@@ -1,0 +1,93 @@
+name: Build Ninja Archer from newest zip
+
+on:
+  push:
+    paths:
+      - '**.zip'
+  workflow_dispatch:
+    inputs:
+      zip_path:
+        description: 'Optional zip path (empty = newest zip in the repo)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Find the newest zip
+        id: zip
+        shell: bash
+        env:
+          INPUT_ZIP: ${{ github.event.inputs.zip_path }}
+        run: |
+          set -e
+          if [ -n "$INPUT_ZIP" ]; then
+            latest="$INPUT_ZIP"
+          else
+            latest=""; best=0
+            while IFS= read -r f; do
+              ts=$(git log -1 --format=%ct -- "$f")
+              if [ "$ts" -ge "$best" ]; then best="$ts"; latest="$f"; fi
+            done < <(git ls-files '*.zip')
+          fi
+          if [ -z "$latest" ]; then echo "No zip file found"; exit 1; fi
+          echo "Using zip: $latest"
+          echo "path=$latest" >> "$GITHUB_OUTPUT"
+
+      - name: Unzip
+        id: src
+        shell: bash
+        env:
+          ZIP: ${{ steps.zip.outputs.path }}
+        run: |
+          set -e
+          rm -rf _src && mkdir _src
+          unzip -q "$ZIP" -d _src
+          settings=$(find _src -name settings.gradle | head -n 1)
+          if [ -z "$settings" ]; then echo "settings.gradle not found in zip"; exit 1; fi
+          echo "root=$(dirname "$settings")" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: '8.5'
+
+      - name: Build APK and desktop JAR
+        working-directory: ${{ steps.src.outputs.root }}
+        run: gradle :android:assembleDebug :desktop:dist --no-daemon --stacktrace
+
+      - name: Collect results
+        shell: bash
+        env:
+          ROOT: ${{ steps.src.outputs.root }}
+        run: |
+          set -e
+          mkdir -p dist
+          cp "$ROOT"/android/build/outputs/apk/debug/*.apk dist/NinjaArcher-debug.apk
+          cp "$ROOT"/desktop/build/libs/NinjaArcher-desktop.jar dist/
+          ls -la dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NinjaArcher-build-${{ github.run_number }}
+          path: dist/*
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Ninja Archer build ${{ github.run_number }}
+          body: Built from ${{ steps.zip.outputs.path }}
+          files: dist/*
